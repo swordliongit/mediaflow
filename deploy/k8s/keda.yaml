@@ -1,0 +1,22 @@
+# Scale workers on queue depth instead of CPU (requires KEDA, https://keda.sh).
+# Render time is dominated by ffmpeg, so "jobs waiting" is the honest signal: CPU is already
+# saturated by a handful of renders, while the backlog says how many more workers would help.
+# Replaces the CPU HorizontalPodAutoscaler in mediaflow.yaml when KEDA is installed.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: mediaflow-worker
+spec:
+  scaleTargetRef:
+    name: mediaflow-worker
+  minReplicaCount: 0        # no jobs, no worker pods
+  maxReplicaCount: 20
+  cooldownPeriod: 120       # seconds without backlog before scaling in
+  triggers:
+    - type: nats-jetstream
+      metadata:
+        natsServerMonitoringEndpoint: "nats.default.svc.cluster.local:8222"
+        account: "$G"
+        stream: JOBS
+        consumer: workers
+        lagThreshold: "4"   # one worker pod per 4 waiting jobs (2 renders each, plus headroom)

@@ -17,6 +17,10 @@ services:
     ports: ["8222:8222"] # monitoring
     volumes: [natsdata:/data]
 
+  jaeger:
+    image: jaegertracing/jaeger:2.11.0
+    ports: ["16686:16686"] # trace UI: http://localhost:16686
+
   api:
     build: { context: ., target: api, args: { SERVICE: api } }
     depends_on:
@@ -26,6 +30,7 @@ services:
       DATABASE_URL: postgres://mediaflow:mediaflow@postgres:5432/mediaflow?sslmode=disable
       NATS_URL: nats://nats:4222
       STORAGE_DIR: /data
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
     ports: ["8080:8080", "9090:9090"]
     volumes: [media:/data]
 
@@ -36,6 +41,7 @@ services:
       NATS_URL: nats://nats:4222
       STORAGE_DIR: /data
       WORKER_CONCURRENCY: "2"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
     volumes: [media:/data]
     deploy:
       replicas: 2

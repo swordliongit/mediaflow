@@ -25,7 +25,8 @@ flowchart LR
 | **API** | gRPC `JobService`: `SubmitJob`, `GetJob`, `WatchJob` (server stream), `ListJobs` (keyset pagination); HTTP for streaming uploads, `/healthz`, `/readyz`, `/metrics` |
 | **Messaging** | JetStream work queue for jobs, a stream for job events, durable pull consumers |
 | **Storage** | PostgreSQL via pgx; a shared volume for media (an object store fits the same interface) |
-| **Ops** | Prometheus metrics, JSON logs, graceful shutdown, Docker images, Compose, Kubernetes manifests with HPA and PDB, CI with the race detector |
+| **Observability** | OpenTelemetry tracing across both services and the queue, Prometheus metrics, JSON logs with trace ids |
+| **Ops** | Graceful shutdown, Docker images, Compose (with Jaeger), Kubernetes manifests with HPA, KEDA queue-depth scaling and PDB, CI with the race detector |
 
 ## Design decisions
 
@@ -44,6 +45,10 @@ flowchart LR
 **Graceful shutdown.** On SIGTERM a worker stops pulling, gives running renders `SHUTDOWN_GRACE` to finish, then cancels ffmpeg (with `WaitDelay` so a stuck process is killed) and NAKs the job so another worker starts it immediately rather than after the lease expires.
 
 **Watching without blocking.** `WatchJob` subscribes before it reads the current state, so no update falls in between. Each watcher has a one-slot buffer that always holds the newest state: a slow client skips intermediate progress values and never blocks the event consumer or grows memory.
+
+**One job, one trace.** The W3C trace context rides in gRPC metadata and in NATS message headers, so a job's whole life is a single trace: the `SubmitJob` call, the publish, the worker's attempt (a retry is a second `job.process` span in the same trace), `ffprobe` and every `ffmpeg.render`, and each event the API applies afterwards, down to the SQL queries. Worker logs carry the trace id. With `OTEL_EXPORTER_OTLP_ENDPOINT` unset nothing is exported; with it set (Compose points it at Jaeger) slow jobs can be taken apart render by render.
+
+**Scaling on the backlog.** One render already uses every core, so CPU is a poor scaling signal: it is pinned at 100 % with two jobs or two hundred. `deploy/k8s/keda.yaml` scales worker pods on the JetStream consumer's pending count instead, down to zero when the queue is empty.
 
 **Keyset pagination.** `ListJobs` pages on `(created_at, id)`, so page 1000 costs the same as page 1 and rows inserted meanwhile never shift pages. A partial index covers only unfinished jobs, which keeps the stuck-job scan small however many finished jobs accumulate.
 
@@ -88,13 +93,19 @@ The end-to-end suite starts a JetStream server and PostgreSQL in-process and run
 - a job that always fails ends `FAILED` after the maximum attempts
 - 200 jobs across 4 worker processes are each rendered exactly once
 - input validation, not-found, and pagination without gaps or duplicates
+- one job is one trace: the worker's span and every applied event share the `SubmitJob` trace
+
+Chaos tests:
+
+- the NATS server is stopped for longer than the worker lease in the middle of a 20-job batch and restarted on the same storage: all jobs finish (in-flight ones lose their lease and are re-run). A shorter outage is absorbed by the client's reconnect buffer without any re-run.
+- the API commits a job and dies before publishing it: the re-publish sweep finds it and it is rendered exactly once
 
 The ffmpeg tests render a synthetic clip to every output and check the files (thumbnail count, HLS master playlist with both renditions, video height), that cancellation stops ffmpeg, and that corrupt input is classified as permanent.
 
 ## Run it
 
 ```bash
-docker compose up --build        # postgres, nats, api, 2 workers
+docker compose up --build        # postgres, nats, jaeger, api, 2 workers; traces at http://localhost:16686
 go run ./cmd/mfctl -file clip.mp4 -outputs thumbnails,mp4-720p,hls
 ```
 
@@ -143,5 +154,6 @@ internal/worker    bounded pool, heartbeats, retry/backoff, graceful shutdown
 internal/process   ffmpeg renderer with progress parsing
 internal/server    gRPC service, watcher hub, metrics, HTTP endpoints
 internal/e2e       end-to-end and load tests
-deploy/k8s         Deployments, Service, HPA, PDB
+deploy/k8s         Deployments, Service, HPA, PDB, KEDA ScaledObject
+internal/telemetry OpenTelemetry setup
 ```
