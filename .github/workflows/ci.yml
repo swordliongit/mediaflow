@@ -23,7 +23,7 @@ jobs:
           sudo apt-get install -y protobuf-compiler
           make proto
           # Only the version banner differs between protoc releases; compare everything else.
-          git diff --exit-code -I '^// +(protoc|- protoc)' gen/
+          git diff --exit-code -I '^//.*protoc[[:space:]]+v[0-9]' gen/
       # Race detector on: the worker pool, hub and event consumer are concurrent code.
       - run: go test -race -count=1 ./...
       - run: go test -run xxx -bench . -benchmem ./internal/jobs ./internal/server
