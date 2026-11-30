@@ -146,6 +146,8 @@ type system struct {
 	startWorker func(concurrency int, grace time.Duration) context.CancelFunc
 	// processor used by startWorker; tests may swap in the real ffmpeg processor.
 	processor process.Processor
+	// restartNATS simulates a NATS server crash and restart.
+	restartNATS func(down time.Duration)
 }
 
 // newSystem starts NATS, the API pieces (gRPC over an in-memory listener, event consumer,
@@ -156,17 +158,25 @@ func newSystem(t *testing.T) *system {
 		t.Fatal(err)
 	}
 
-	ns, err := natsserver.NewServer(&natsserver.Options{Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true})
-	if err != nil {
-		t.Fatal(err)
+	storeDir := t.TempDir()
+	startNATS := func(port int) *natsserver.Server {
+		ns, err := natsserver.NewServer(&natsserver.Options{Port: port, JetStream: true, StoreDir: storeDir, NoLog: true, NoSigs: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go ns.Start()
+		if !ns.ReadyForConnections(10 * time.Second) {
+			t.Fatal("nats not ready")
+		}
+		return ns
 	}
-	go ns.Start()
-	if !ns.ReadyForConnections(10 * time.Second) {
-		t.Fatal("nats not ready")
-	}
-	t.Cleanup(ns.Shutdown)
+	ns := startNATS(-1)
+	natsPort := ns.Addr().(*net.TCPAddr).Port
+	var nsMu sync.Mutex
+	t.Cleanup(func() { nsMu.Lock(); ns.Shutdown(); nsMu.Unlock() })
 
-	nc, err := nats.Connect(ns.ClientURL())
+	// Clients reconnect quickly and indefinitely, as in production.
+	nc, err := nats.Connect(ns.ClientURL(), nats.MaxReconnects(-1), nats.ReconnectWait(100*time.Millisecond))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,6 +217,16 @@ func newSystem(t *testing.T) *system {
 	go func() { _ = server.WatchDeadLetters(ctx, nc, js, publish, log) }()
 
 	sys := &system{client: pb.NewJobServiceClient(conn), js: js, nc: nc, fake: newFake(), store: st, qcfg: qcfg, log: log, ctx: ctx}
+	// restartNATS stops the server and brings it back on the same port with the same data,
+	// like a pod restart with a persistent volume.
+	sys.restartNATS = func(down time.Duration) {
+		nsMu.Lock()
+		defer nsMu.Unlock()
+		ns.Shutdown()
+		ns.WaitForShutdown()
+		time.Sleep(down)
+		ns = startNATS(natsPort)
+	}
 	sys.processor = sys.fake
 	sys.startWorker = func(concurrency int, grace time.Duration) context.CancelFunc {
 		cons, err := js.Consumer(ctx, queue.JobsStream, queue.WorkersConsumer)
