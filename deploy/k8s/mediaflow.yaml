@@ -1,0 +1,117 @@
+# Mediaflow on Kubernetes. Assumes PostgreSQL and a NATS cluster with JetStream exist
+# (for example the official NATS Helm chart) and a ReadWriteMany volume for media.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mediaflow
+data:
+  NATS_URL: nats://nats:4222
+  STORAGE_DIR: /data
+  JOB_MAX_ATTEMPTS: "3"
+  JOB_ACK_WAIT: 30s
+  JOB_MAX_IN_FLIGHT: "64"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mediaflow-media
+spec:
+  accessModes: [ReadWriteMany]
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mediaflow-api
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: mediaflow-api } }
+  template:
+    metadata:
+      labels: { app: mediaflow-api }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "8080" }
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: api
+          image: ghcr.io/swordliongit/mediaflow-api:latest
+          envFrom: [{ configMapRef: { name: mediaflow } }]
+          env:
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: mediaflow-db, key: url } }
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: grpc, containerPort: 9090 }
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          volumeMounts: [{ name: media, mountPath: /data }]
+      volumes:
+        - name: media
+          persistentVolumeClaim: { claimName: mediaflow-media }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mediaflow-api
+spec:
+  selector: { app: mediaflow-api }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+    - { name: grpc, port: 9090, targetPort: grpc }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mediaflow-worker
+spec:
+  replicas: 3
+  selector: { matchLabels: { app: mediaflow-worker } }
+  template:
+    metadata:
+      labels: { app: mediaflow-worker }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9100" }
+    spec:
+      # Longer than SHUTDOWN_GRACE: running renders get time to finish or are handed back.
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: worker
+          image: ghcr.io/swordliongit/mediaflow-worker:latest
+          envFrom: [{ configMapRef: { name: mediaflow } }]
+          env:
+            - { name: WORKER_CONCURRENCY, value: "2" }
+            - { name: SHUTDOWN_GRACE, value: 30s }
+          ports: [{ name: metrics, containerPort: 9100 }]
+          resources:
+            requests: { cpu: "2", memory: 1Gi } # ffmpeg is CPU bound: one render per core
+            limits: { memory: 2Gi }
+          volumeMounts: [{ name: media, mountPath: /data }]
+      volumes:
+        - name: media
+          persistentVolumeClaim: { claimName: mediaflow-media }
+---
+# Scale workers on CPU. A queue-depth scaler (KEDA's NATS JetStream trigger) is the better signal
+# in production; CPU keeps this manifest dependency-free.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: mediaflow-worker
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: mediaflow-worker }
+  minReplicas: 1
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 70 } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mediaflow-worker
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: mediaflow-worker } }

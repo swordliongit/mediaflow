@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package mediaflow.v1;
+
+option go_package = "github.com/swordliongit/mediaflow/gen/mediaflow/v1;mediaflowv1";
+
+import "google/protobuf/timestamp.proto";
+
+// JobService accepts media processing jobs and reports their progress.
+service JobService {
+  // SubmitJob registers a source file that is already in storage and queues it.
+  // Submitting the same idempotency key twice returns the existing job.
+  rpc SubmitJob(SubmitJobRequest) returns (Job);
+
+  rpc GetJob(GetJobRequest) returns (Job);
+
+  // WatchJob streams the job's state every time it changes, starting with the current one.
+  // The stream ends when the job reaches a terminal state.
+  rpc WatchJob(WatchJobRequest) returns (stream Job);
+
+  rpc ListJobs(ListJobsRequest) returns (ListJobsResponse);
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_QUEUED = 1;
+  JOB_STATE_RUNNING = 2;
+  JOB_STATE_SUCCEEDED = 3;
+  JOB_STATE_FAILED = 4;
+}
+
+// Output renditions a job can produce.
+enum Output {
+  OUTPUT_UNSPECIFIED = 0;
+  OUTPUT_THUMBNAILS = 1; // a contact sheet of JPEG frames
+  OUTPUT_MP4_720P = 2;
+  OUTPUT_MP4_480P = 3;
+  OUTPUT_HLS = 4;        // adaptive streaming playlist (480p + 720p)
+}
+
+message Job {
+  string id = 1;
+  string source_key = 2;
+  repeated Output outputs = 3;
+  JobState state = 4;
+  int32 progress_percent = 5;
+  int32 attempts = 6;
+  string error = 7;
+  repeated Artifact artifacts = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message Artifact {
+  Output output = 1;
+  string key = 2;
+  int64 size_bytes = 3;
+}
+
+message SubmitJobRequest {
+  string source_key = 1;
+  repeated Output outputs = 2;
+  // Optional. Clients retrying after a timeout send the same key and get the same job back.
+  string idempotency_key = 3;
+}
+
+message GetJobRequest { string id = 1; }
+message WatchJobRequest { string id = 1; }
+
+message ListJobsRequest {
+  JobState state = 1;   // optional filter
+  int32 page_size = 2;  // default 50, max 200
+  string page_token = 3;
+}
+
+message ListJobsResponse {
+  repeated Job jobs = 1;
+  string next_page_token = 2;
+}

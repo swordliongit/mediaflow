@@ -1,0 +1,47 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: mediaflow
+      POSTGRES_USER: mediaflow
+      POSTGRES_PASSWORD: mediaflow
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mediaflow"]
+      interval: 3s
+      retries: 20
+    volumes: [pgdata:/var/lib/postgresql/data]
+
+  nats:
+    image: nats:2.12-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports: ["8222:8222"] # monitoring
+    volumes: [natsdata:/data]
+
+  api:
+    build: { context: ., target: api, args: { SERVICE: api } }
+    depends_on:
+      postgres: { condition: service_healthy }
+      nats: { condition: service_started }
+    environment:
+      DATABASE_URL: postgres://mediaflow:mediaflow@postgres:5432/mediaflow?sslmode=disable
+      NATS_URL: nats://nats:4222
+      STORAGE_DIR: /data
+    ports: ["8080:8080", "9090:9090"]
+    volumes: [media:/data]
+
+  worker:
+    build: { context: ., target: worker, args: { SERVICE: worker } }
+    depends_on: [api]
+    environment:
+      NATS_URL: nats://nats:4222
+      STORAGE_DIR: /data
+      WORKER_CONCURRENCY: "2"
+    volumes: [media:/data]
+    deploy:
+      replicas: 2
+    stop_grace_period: 30s # matches SHUTDOWN_GRACE + margin
+
+volumes:
+  pgdata:
+  natsdata:
+  media:
