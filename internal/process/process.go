@@ -16,9 +16,16 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/swordliongit/mediaflow/internal/jobs"
 	"github.com/swordliongit/mediaflow/internal/storage"
 )
+
+var tracer = otel.Tracer("github.com/swordliongit/mediaflow/internal/process")
 
 // Processor renders every output of a job. progress is called with 0-100 as work advances.
 type Processor interface {
@@ -73,14 +80,22 @@ func (f *FFmpeg) Process(ctx context.Context, j jobs.Job, progress func(int)) ([
 			return nil, err
 		}
 
+		rctx, span := tracer.Start(ctx, "ffmpeg.render", trace.WithAttributes(
+			attribute.String("media.output", out.String()), attribute.Float64("media.duration_seconds", duration.Seconds())))
 		args := ffmpegArgs(out, src, dst)
-		if err := f.run(ctx, args, duration, func(p int) { progress(base + p*share/100) }); err != nil {
+		if err := f.run(rctx, args, duration, func(p int) { progress(base + p*share/100) }); err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "render failed")
+			span.End()
 			return nil, fmt.Errorf("render %s: %w", out, err)
 		}
 		size, err := f.Store.Size(key)
 		if err != nil {
+			span.End()
 			return nil, err
 		}
+		span.SetAttributes(attribute.Int64("media.output_bytes", size))
+		span.End()
 		artifacts = append(artifacts, jobs.Artifact{Output: out, Key: key, SizeBytes: size})
 	}
 	return artifacts, nil
@@ -113,6 +128,8 @@ func ffmpegArgs(out jobs.Output, src, dst string) []string {
 }
 
 func (f *FFmpeg) probeDuration(ctx context.Context, src string) (time.Duration, error) {
+	ctx, span := tracer.Start(ctx, "ffprobe")
+	defer span.End()
 	cmd := exec.CommandContext(ctx, f.bin("ffprobe", f.FFprobe),
 		"-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", src)
 	var stderr bytes.Buffer

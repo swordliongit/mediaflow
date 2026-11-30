@@ -10,6 +10,10 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/swordliongit/mediaflow/internal/jobs"
 	"github.com/swordliongit/mediaflow/internal/process"
@@ -84,6 +88,8 @@ func (w *Worker) Run(ctx context.Context) error {
 	return nil
 }
 
+var tracer = otel.Tracer("github.com/swordliongit/mediaflow/internal/worker")
+
 func (w *Worker) handle(ctx context.Context, msg jetstream.Msg) {
 	j, err := queue.DecodeJob(msg.Data())
 	if err != nil {
@@ -98,6 +104,15 @@ func (w *Worker) handle(ctx context.Context, msg jetstream.Msg) {
 	}
 	attempt := int(meta.NumDelivered)
 	log := w.log.With("job", j.ID, "attempt", attempt)
+
+	// The span continues the trace started by SubmitJob; cancellation still comes from ctx.
+	ctx, span := tracer.Start(queue.Extract(ctx, msg), "job.process", trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(attribute.String("job.id", j.ID.String()), attribute.Int("job.attempt", attempt),
+			attribute.Int("job.outputs", len(j.Outputs))))
+	defer span.End()
+	if sc := span.SpanContext(); sc.IsValid() {
+		log = log.With("trace_id", sc.TraceID().String())
+	}
 
 	w.metrics.InFlight.Inc()
 	defer w.metrics.InFlight.Dec()
@@ -148,18 +163,23 @@ func (w *Worker) handle(ctx context.Context, msg jetstream.Msg) {
 			return
 		}
 		_ = msg.Ack()
+		span.SetAttributes(attribute.String("job.outcome", "succeeded"))
 		w.metrics.observe("succeeded", elapsed)
 		log.Info("job succeeded", "took", elapsed)
 
 	case ctx.Err() != nil:
 		// Shutting down: give the job back right away rather than reporting a failure.
 		_ = msg.Nak()
+		span.SetAttributes(attribute.String("job.outcome", "interrupted"))
 		w.metrics.observe("interrupted", elapsed)
 		log.Info("job handed back on shutdown")
 
 	case errors.Is(procErr, process.ErrPermanent) || attempt >= w.cfg.MaxDeliver:
 		_ = w.emit(ctx, jobs.Event{JobID: j.ID, Kind: jobs.EventFailed, Attempt: attempt, Error: procErr.Error()})
 		_ = msg.Term()
+		span.SetAttributes(attribute.String("job.outcome", "failed"))
+		span.RecordError(procErr)
+		span.SetStatus(codes.Error, "job failed")
 		w.metrics.observe("failed", elapsed)
 		log.Warn("job failed", "err", procErr)
 
@@ -167,6 +187,8 @@ func (w *Worker) handle(ctx context.Context, msg jetstream.Msg) {
 		_ = w.emit(ctx, jobs.Event{JobID: j.ID, Kind: jobs.EventRetrying, Attempt: attempt, Error: procErr.Error()})
 		// Back off a little more on every attempt: 5 s, 10 s, 20 s...
 		_ = msg.NakWithDelay(time.Duration(1<<(attempt-1)) * 5 * time.Second)
+		span.SetAttributes(attribute.String("job.outcome", "retrying"))
+		span.RecordError(procErr)
 		w.metrics.observe("retrying", elapsed)
 		log.Warn("attempt failed, will retry", "err", procErr)
 	}

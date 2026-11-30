@@ -23,6 +23,7 @@ import (
 	"github.com/swordliongit/mediaflow/internal/process"
 	"github.com/swordliongit/mediaflow/internal/queue"
 	"github.com/swordliongit/mediaflow/internal/storage"
+	"github.com/swordliongit/mediaflow/internal/telemetry"
 	"github.com/swordliongit/mediaflow/internal/worker"
 )
 
@@ -37,6 +38,12 @@ func main() {
 func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	shutdownTracing, err := telemetry.Setup(ctx, "mediaflow-worker")
+	if err != nil {
+		return err
+	}
+	defer shutdownTracing(context.WithoutCancel(ctx)) //nolint:errcheck
 
 	nc, err := nats.Connect(config.Env("NATS_URL", nats.DefaultURL), nats.Name("mediaflow-worker"), nats.MaxReconnects(-1))
 	if err != nil {

@@ -9,11 +9,17 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/swordliongit/mediaflow/internal/jobs"
 	"github.com/swordliongit/mediaflow/internal/queue"
 	"github.com/swordliongit/mediaflow/internal/store"
 )
+
+var eventTracer = otel.Tracer("github.com/swordliongit/mediaflow/internal/server")
 
 // EventConsumer records worker events in PostgreSQL and notifies local watchers.
 type EventConsumer struct {
@@ -36,7 +42,15 @@ func (c *EventConsumer) Run(ctx context.Context, cons jetstream.Consumer) error 
 			_ = msg.Term()
 			return
 		}
-		j, changed, err := c.store.ApplyEvent(ctx, e)
+		sctx, span := eventTracer.Start(queue.Extract(ctx, msg), "job.event.apply", trace.WithSpanKind(trace.SpanKindConsumer),
+			trace.WithAttributes(attribute.String("job.id", e.JobID.String()), attribute.String("job.event", string(e.Kind))))
+		defer span.End()
+		j, changed, err := c.store.ApplyEvent(sctx, e)
+		span.SetAttributes(attribute.Bool("job.changed", changed))
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "apply failed")
+		}
 		switch {
 		case errors.Is(err, store.ErrNotFound):
 			c.log.Warn("event for unknown job", "job", e.JobID)

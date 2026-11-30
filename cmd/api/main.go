@@ -13,11 +13,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/exaring/otelpgx"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
@@ -31,6 +33,7 @@ import (
 	"github.com/swordliongit/mediaflow/internal/server"
 	"github.com/swordliongit/mediaflow/internal/storage"
 	"github.com/swordliongit/mediaflow/internal/store"
+	"github.com/swordliongit/mediaflow/internal/telemetry"
 )
 
 func main() {
@@ -45,7 +48,18 @@ func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	db, err := pgxpool.New(ctx, config.Env("DATABASE_URL", "postgres://mediaflow:mediaflow@localhost:5432/mediaflow?sslmode=disable"))
+	shutdownTracing, err := telemetry.Setup(ctx, "mediaflow-api")
+	if err != nil {
+		return err
+	}
+	defer shutdownTracing(context.WithoutCancel(ctx)) //nolint:errcheck
+
+	poolCfg, err := pgxpool.ParseConfig(config.Env("DATABASE_URL", "postgres://mediaflow:mediaflow@localhost:5432/mediaflow?sslmode=disable"))
+	if err != nil {
+		return err
+	}
+	poolCfg.ConnConfig.Tracer = otelpgx.NewTracer() // every query is a span in the job's trace
+	db, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return err
 	}
@@ -83,7 +97,9 @@ func run(log *slog.Logger) error {
 
 	jobStore := store.New(db)
 	hub := server.NewHub()
-	grpcSrv := grpc.NewServer(grpc.ChainUnaryInterceptor(rpcMetrics.Unary()), grpc.ChainStreamInterceptor(rpcMetrics.Stream()))
+	grpcSrv := grpc.NewServer(
+		grpc.StatsHandler(otelgrpc.NewServerHandler()), // starts the trace (or joins the caller's)
+		grpc.ChainUnaryInterceptor(rpcMetrics.Unary()), grpc.ChainStreamInterceptor(rpcMetrics.Stream()))
 	pb.RegisterJobServiceServer(grpcSrv, server.NewJobService(jobStore, js, hub, log))
 	healthSrv := health.NewServer()
 	healthpb.RegisterHealthServer(grpcSrv, healthSrv)

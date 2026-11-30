@@ -20,6 +20,11 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
@@ -36,10 +41,14 @@ import (
 var (
 	sharedDB  *pgxpool.Pool
 	sharedDSN string
+	// spans records every span the system under test produces, for the tracing tests.
+	spans = tracetest.NewSpanRecorder()
 )
 
 // TestMain starts one PostgreSQL for the package; each test truncates the tables it uses.
 func TestMain(m *testing.M) {
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
+	otel.SetTextMapPropagator(propagation.TraceContext{})
 	dir, _ := os.MkdirTemp("", "mediaflow-pg-*")
 	port := freePort()
 	pg := embeddedpostgres.NewDatabase(embeddedpostgres.DefaultConfig().
@@ -176,7 +185,7 @@ func newSystem(t *testing.T) *system {
 	hub := server.NewHub()
 
 	lis := bufconn.Listen(1 << 20)
-	srv := grpc.NewServer()
+	srv := grpc.NewServer(grpc.StatsHandler(otelgrpc.NewServerHandler()))
 	pb.RegisterJobServiceServer(srv, server.NewJobService(st, js, hub, log))
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)

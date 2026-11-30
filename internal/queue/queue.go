@@ -9,7 +9,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/swordliongit/mediaflow/internal/jobs"
 )
@@ -91,8 +97,7 @@ func PublishJob(ctx context.Context, js jetstream.JetStream, j jobs.Job) error {
 	if err != nil {
 		return err
 	}
-	_, err = js.Publish(ctx, JobsSubject, body, jetstream.WithMsgID(j.ID.String()))
-	return err
+	return publish(ctx, js, JobsSubject, body, j.ID.String(), "jobs.submit publish", attribute.String("job.id", j.ID.String()))
 }
 
 func DecodeJob(data []byte) (jobs.Job, error) {
@@ -114,8 +119,35 @@ func PublishEvent(ctx context.Context, js jetstream.JetStream, e jobs.Event) err
 	// Message id per (job, attempt, kind, progress): a worker that retries a publish after a
 	// timeout does not record the same event twice.
 	msgID := e.JobID.String() + "/" + string(e.Kind) + "/" + strconv.Itoa(e.Attempt) + "/" + strconv.Itoa(e.Progress)
-	_, err = js.Publish(ctx, "jobs.events."+e.JobID.String(), body, jetstream.WithMsgID(msgID))
-	return err
+	return publish(ctx, js, "jobs.events."+e.JobID.String(), body, msgID, "jobs.events publish",
+		attribute.String("job.id", e.JobID.String()), attribute.String("job.event", string(e.Kind)))
+}
+
+var tracer = otel.Tracer("github.com/swordliongit/mediaflow/internal/queue")
+
+// publish sends one message with the current trace context in its headers, so the consumer's
+// span joins the same trace.
+func publish(ctx context.Context, js jetstream.JetStream, subject string, body []byte, msgID, spanName string, attrs ...attribute.KeyValue) error {
+	ctx, span := tracer.Start(ctx, spanName, trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(append(attrs, attribute.String("messaging.system", "nats"), attribute.String("messaging.destination.name", subject))...))
+	defer span.End()
+
+	msg := &nats.Msg{Subject: subject, Data: body, Header: nats.Header{}}
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(msg.Header))
+	if _, err := js.PublishMsg(ctx, msg, jetstream.WithMsgID(msgID)); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "publish failed")
+		return err
+	}
+	return nil
+}
+
+// Extract returns ctx carrying the trace context that the publisher put in the message headers.
+func Extract(ctx context.Context, msg jetstream.Msg) context.Context {
+	if h := msg.Headers(); h != nil {
+		return otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(h))
+	}
+	return ctx
 }
 
 func DecodeEvent(data []byte) (jobs.Event, error) {
